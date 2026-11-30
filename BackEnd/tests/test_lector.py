@@ -229,3 +229,24 @@ def test_ccf_seguido_de_partes_no_es_comision():
 def test_el_24cpt_entero_por_el_lector(monkeypatch):
     _ia_falsa(monkeypatch, {"job_name": "24CPT", "valor_servicio": 211, "tipo_pago": "CC"})
     assert controllers.parse_ticket_con_uso("Job: 24CPT\nPlease send K 211$ Ccf 8$")[0]["ccf"] == 8
+
+
+# ─────────────── D-384: «N after fee» es el valor y sin comisión (KEIDAR, 2026-11-30) ───────────────
+@pytest.mark.parametrize("texto, valor", [
+    ("471.28 total \n455.24 after fee \nGil u ledaz", 455.24),          # 53NTW: gana sobre «total»
+    ("145$ total \n140$ after fee \nBy gil uleadz", 140.0),
+    ("237.60\n229$ after fee\n13$ parts\nCharged by uleadz gil app", 229.0),
+    ("677$ after fee\nGil uleadz", 677.0),
+    ("after fee: 229", 229.0),
+])
+def test_after_fee_es_el_valor_y_sin_comision(texto, valor):
+    s = lector.senales(texto)
+    r = lector.completa({"valor_servicio": 471.28, "tipo_pago": "CC"}, s)
+    assert (r["valor_servicio"], r["tipo_pago"]) == (valor, "CC")      # CC lo pone la IA por el vocabulario, no la regla
+    assert r["sin_fee"] is True and r["ccf"] is None and lector.comision(r, 12.5) == 0.0
+
+
+def test_sin_after_fee_nada_cambia():
+    for texto in ("lockout 300 cash", "feet 300 cash", "total $154 cc"):
+        r = lector.completa({"valor_servicio": 300, "tipo_pago": "CASH"}, lector.senales(texto))
+        assert r["valor_servicio"] == 300 and r["sin_fee"] is False

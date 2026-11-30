@@ -11,6 +11,9 @@ Las reglas del dueño que son EXACTAS no se le preguntan a la IA: las aplica el 
   - «ccf 13» / «13 ccf»       → la comisión de la tarjeta son 13 DÓLARES, tal cual (ya NO son partes de Gil);
   - Cash App, Zelle o Venmo   → la plata la tiene Gil: es CC, pero esas apps no cobran comisión (0).
   Si dice «ccf N», ese valor manda sobre «no fee» y sobre las apps.
+  - «N after fee»             → N es el valor (gana sobre «total» y sobre lo que lea la IA) y sin comisión: ya viene
+    descontada (D-384, KEIDAR escribe «471.28 total / 455.24 after fee»). Manda sobre «ccf». Que «after fee» y «fee»
+    quieren decir TARJETA es una palabra: va en el vocabulario, no aquí (así no está dos veces).
   - el valor, SOLO si la IA lo dejó vacío (MXQ4F del 2026-11-16: lo pierde 1 de cada 5 veces): «total $N» manda; si
     no, la suma de cada «número + pago» del mensaje («278 cc», «22cc / 44cash» = 66 MIXTO, «240$ scanpay»). Nunca
     pisa a la IA. Probada contra los 263 trabajos con texto (sem. 45-46): 170 de 171 iguales (el otro lo cambió una
@@ -37,6 +40,9 @@ _ES_PARTE = re.compile(r"\s*\$?\s*(?:parts?|partes?|keys?|p|cp)\b")
 _TARJETA = r"cc|card|credit|scanpay|zelle|cash\s*app|cashapp|venmo"
 _PAGO = re.compile(rf"(?<![\w.])\$?\s*{_NUM}\s*\$?\s*({_TARJETA}|cash)\b")
 _TOTAL = re.compile(rf"\btotal\s*:?\s*\$?\s*{_NUM}|(?<![\w.])(?:\$\s*{_NUM}|{_NUM}\s*\$)\s*total\b")
+# «455.24 after fee», «229$ after fee», «after fee: 229»: el valor que queda después de la comisión de la tarjeta.
+_DESPUES_DE_FEE = re.compile(rf"(?<![\w.])\$?\s*{_NUM}\s*\$?\s*after\s*(?:the\s*)?(?:cc\s*|card\s*)?fees?\b"
+                             rf"|\bafter\s*(?:the\s*)?(?:cc\s*|card\s*)?fees?\s*:?\s*\$?\s*{_NUM}")
 _PORCENTAJE = re.compile(r"(?<![\w.])(\d{1,3}(?:[.,]\d{1,2})?)\s*%")
 
 
@@ -56,7 +62,8 @@ def senales(texto: str) -> dict[str, Any]:
     sin_fee              True si no se cobra la comisión de la tarjeta («no fee» o una app)
     ccf                  la comisión de la tarjeta en dólares, si la dijo («ccf 13»); si no, None
     porcentaje_tecnico   el % suelto (lo que se lleva el técnico); None si no hay o si hay dos distintos
-    valor                el valor según el texto: «total N» o la suma de «número + pago»; None si no hay
+    valor                el valor según el texto: «N after fee», si no «total N», si no la suma de «número + pago»
+    despues_de_fee       el número de «N after fee» (el valor ya sin comisión); None si no lo dice
     cash, tarjeta        lo de cada lado (para el MIXTO); 0 si no aparece
     """
     t = norm(texto)
@@ -71,10 +78,13 @@ def senales(texto: str) -> dict[str, Any]:
             cash += _n(p[1])
         else:
             tarjeta += _n(p[1])
+    fee = _DESPUES_DE_FEE.search(t)
+    neto = _n(next(g for g in fee.groups() if g)) if fee else None
     tot = _TOTAL.search(t)
-    valor = _n(next(g for g in tot.groups() if g)) if tot else (round(cash + tarjeta, 2) or None)
-    opciones = _opciones_ccf(t)
-    return {"app": app, "sin_fee": app or bool(_SIN_FEE.search(t)), "ccf": _elige_ccf(opciones, valor),
+    valor = neto or (_n(next(g for g in tot.groups() if g)) if tot else (round(cash + tarjeta, 2) or None))
+    opciones = [] if neto else _opciones_ccf(t)          # after fee: la comisión ya está descontada
+    return {"app": app, "sin_fee": app or bool(neto) or bool(_SIN_FEE.search(t)), "ccf": _elige_ccf(opciones, valor),
+            "despues_de_fee": neto,
             "ccf_opciones": opciones, "porcentaje_tecnico": pct, "valor": valor, "cash": round(cash, 2),
             "tarjeta": round(tarjeta, 2)}
 
@@ -119,7 +129,9 @@ def completa(ia: dict[str, Any], senal: dict[str, Any]) -> dict[str, Any]:
     if (senal["app"] or senal["ccf"] is not None) and tipo == "CASH":
         tipo = "CC"
     extra: dict[str, Any] = {}
-    if not ia.get("valor_servicio") and senal.get("valor"):     # la IA lo perdió: lo dice el texto
+    if senal.get("despues_de_fee"):          # «N after fee»: ese es el valor, con la comisión ya descontada
+        extra = {"valor_servicio": senal["despues_de_fee"]}
+    elif not ia.get("valor_servicio") and senal.get("valor"):     # la IA lo perdió: lo dice el texto
         extra["valor_servicio"] = senal["valor"]
         if senal.get("cash") and senal.get("tarjeta"):           # «22cc / 44cash»: hubo de los dos
             tipo = "MIXTO"
