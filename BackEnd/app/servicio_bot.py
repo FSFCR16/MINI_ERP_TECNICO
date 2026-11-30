@@ -793,6 +793,80 @@ def borra(db: Session, ids: list[int]) -> int:
     return len(regs)
 
 
+# ─────────────────────────────── lo que falta por resolver (D-383) ───────────────────────────────
+# La lista de problemas de un número sale SIEMPRE de aquí, del estado de cada mensaje. El chat no guarda copia: antes la
+# guardaba 7 días y, si se borraba algo en el ERP, seguía preguntándolo y no dejaba avanzar (Contractors 2026-11-30).
+def _ids_de(p: dict[str, Any]) -> list[int]:
+    tipo, cosa = p["tipo"], p["cosa"]
+    if tipo == "lote_iguales":
+        return [i for g in cosa for i in g[0]["grupo"]]
+    if tipo == "grupo":
+        return list(cosa[0]["grupo"])
+    if tipo == "lote_repetidos":
+        return [x["mensaje_id"] for x in cosa]
+    return [cosa["mensaje_id"]]
+
+
+def _preguntas_de_tanda(db: Session, ms: list[MensajeBot], uno_por_uno: set[int]) -> list[dict[str, Any]]:
+    """Las preguntas de una tanda, en el orden de siempre: iguales, repetidos, grupos distintos, técnico y datos.
+    De dos en adelante, los iguales y los repetidos van en una sola pregunta (salvo los que pidió ver uno por uno)."""
+    grupos: dict[str, list[MensajeBot]] = {}
+    for m in ms:
+        if m.estado == "duda_grupo":
+            ia = json.loads(m.salida_ia or "{}") or {}
+            grupos.setdefault(_llave_de_grupo(m, ia) if ia else f"M{m.id}", []).append(m)
+    gs = []
+    for g in grupos.values():
+        ia = json.loads(g[0].salida_ia or "{}") or {}
+        extra = {"grupo": [m.id for m in g], "iguales": len({m.texto for m in g}) == 1,
+                 "ya_registrado": ya_registrado(db, ia.get("job_name")) if ia.get("job_name") else None}
+        gs.append([_respuesta(m, None, **extra) for m in g])
+    iguales = [g for g in gs if g[0]["iguales"]]
+    reps = [_respuesta(m) for m in ms if m.estado == "repetido"]
+    en_lote = [x for x in reps if x["mensaje_id"] not in uno_por_uno]
+    out = [("lote_iguales", iguales)] if len(iguales) >= 2 else [("grupo", g) for g in iguales]
+    out += [("lote_repetidos", en_lote)] if len(en_lote) >= 2 else [("repetido", x) for x in en_lote]
+    out += [("repetido", x) for x in reps if x["mensaje_id"] in uno_por_uno]
+    out += [("grupo", g) for g in gs if not g[0]["iguales"]]
+    out += [("tecnico", _respuesta(m)) for m in ms if m.estado == "sin_tecnico"]
+    out += [("dato", _respuesta(m)) for m in ms if m.estado not in ("duda_grupo", "repetido", "sin_tecnico")]
+    preguntas = []
+    for tipo, cosa in out:
+        p = {"tipo": tipo, "cosa": cosa, "tanda": ms[0].tanda, "semana": ms[0].semana}
+        p["ids"] = _ids_de(p)
+        p["tecnicos"] = sorted({m.tecnico for m in ms if m.id in p["ids"] and m.tecnico})
+        preguntas.append(p)
+    return preguntas
+
+
+def problemas(db: Session, remitente: str, orden: str = "viejos", saltados: list[int] | None = None,
+              uno_por_uno: list[int] | None = None) -> list[dict[str, Any]]:
+    """Lo que le falta por resolver a ese número, una pregunta por problema. `orden`: «viejos» (la tanda más vieja
+    primero) o «nuevos». Lo `saltados` («Dejar para después») va al final."""
+    ms = (db.query(MensajeBot).filter(MensajeBot.remitente == remitente, MensajeBot.estado.in_(list(MOTIVOS)))
+          .order_by(MensajeBot.id).all())
+    por_tanda: dict[str, list[MensajeBot]] = {}
+    for m in ms:
+        por_tanda.setdefault(m.tanda or f"m{m.id}", []).append(m)
+    tandas = sorted(por_tanda.values(), key=lambda g: g[0].id, reverse=orden == "nuevos")
+    preguntas = [p for g in tandas for p in _preguntas_de_tanda(db, g, set(uno_por_uno or []))]
+    fuera = set(saltados or [])
+    return sorted(preguntas, key=lambda p: bool(fuera & set(p["ids"])))       # estable: el orden de antes se queda
+
+
+def descarta(db: Session, remitente: str, antes_de: int | None = None) -> int:
+    """«Descartar»: lo que falta por resolver de ese número sale de pendientes y ya no frena el cierre de la semana.
+    Con `antes_de`, solo lo anterior a ese mensaje (lo de antes de la tanda nueva). Lo que ya entró no se toca."""
+    q = db.query(MensajeBot).filter(MensajeBot.remitente == remitente, MensajeBot.estado.in_(list(MOTIVOS)))
+    if antes_de:
+        q = q.filter(MensajeBot.id < antes_de)
+    ms = q.all()
+    for m in ms:
+        m.estado = "descartado"
+    db.commit()
+    return len(ms)
+
+
 def deshace_tanda(db: Session, tanda: str) -> dict[str, int]:
     """«deshacer»: quita lo que entró en esa tanda y sigue por validar (lo ya aprobado en el panel no se toca)."""
     ms = db.query(MensajeBot).filter(MensajeBot.tanda == tanda).all()

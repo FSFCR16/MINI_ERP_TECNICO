@@ -470,3 +470,62 @@ def test_sin_numero_de_job_no_entra_y_citando_el_numero_si():
     h = servicio_bot.corrige(db, "w-sj-1", "ABJ-77", lector=lambda texto: ({**UNO, "job_name": "ABJ-77"}, dict(USO)))
     assert h["estado"] == "creado" and h["registro"]["job_name"] == "ABJ-77"
     db.close()
+
+
+# ─────────────── D-383: lo que falta por resolver sale del ERP, no de una copia en el chat ───────────────
+def test_problemas_salen_del_estado_y_lo_borrado_o_descartado_ya_no_se_pregunta():
+    tel = "573000000383"
+    vieja = _tanda([{"texto": "AFIK\nv1", "wamid": "w-p-1", "remitente": tel},
+                    {"texto": "AFIK\nv2", "wamid": "w-p-2", "remitente": tel}],
+                   {"v1": {**CASH300, "job_name": "P-V1", "valor_servicio": None},
+                    "v2": {**CASH300, "job_name": "P-V2", "valor_servicio": None}})
+    nueva = _tanda([{"texto": "NICK\nn1", "wamid": "w-p-3", "remitente": tel},
+                    {"texto": "AFIK\notro", "wamid": "w-p-4", "remitente": "573999"}],
+                   {"n1": {**CASH300, "job_name": "P-N1", "valor_servicio": None},
+                    "otro": {**CASH300, "job_name": "P-OT", "valor_servicio": None}})
+    v1, v2 = (x["mensaje_id"] for x in vieja["resultados"])
+    n1 = nueva["resultados"][0]["mensaje_id"]
+    db = SessionLocal()
+    ids = lambda **kw: [p["ids"][0] for p in servicio_bot.problemas(db, tel, **kw)]
+    assert ids() == [v1, v2, n1]                                   # solo los de ese número, la tanda vieja primero
+    assert ids(orden="nuevos") == [n1, v1, v2]                     # «Lo nuevo primero»
+    assert ids(saltados=[v1]) == [v2, n1, v1]                      # «Dejar para después»: al final
+    p = servicio_bot.problemas(db, tel)[0]
+    assert p["tipo"] == "dato" and p["tecnicos"] == ["AFIK"] and p["semana"] == ACTUAL
+    db.get(MensajeBot, v2).estado = "borrado"                      # lo que se borra en el ERP deja de preguntarse
+    db.commit()
+    assert ids() == [v1, n1]
+    assert servicio_bot.descarta(db, tel, antes_de=n1) == 1        # «Descartar los de antes»: lo nuevo se queda
+    assert ids() == [n1]
+    assert [b["mensaje_id"] for b in servicio_bot.bloqueados(db, ACTUAL)].count(v1) == 0   # sale de pendientes
+    assert servicio_bot.descarta(db, tel) == 1 and ids() == []      # «Descartar todos»
+    db.close()
+
+
+def test_problemas_arma_las_preguntas_de_grupo_y_repetidos_como_la_tanda():
+    tel = "573000000384"
+    _tanda([{"texto": "NICK\nr0", "wamid": "w-q-0"}], {"r0": {**UNO, "job_name": "Q-R1"}})
+    _tanda([{"texto": "NICK\nr00", "wamid": "w-q-00"}], {"r00": {**UNO, "job_name": "Q-R2"}})
+    t = _tanda([{"texto": "NICK\nr1", "wamid": "w-q-1", "remitente": tel},
+                {"texto": "NICK\nr2", "wamid": "w-q-2", "remitente": tel},
+                {"texto": "NICK\ng1", "wamid": "w-q-3", "remitente": tel},
+                {"texto": "NICK\ng2", "wamid": "w-q-4", "remitente": tel}],
+               {"r1": {**UNO, "job_name": "Q-R1"}, "r2": {**UNO, "job_name": "Q-R2"},
+                "g1": {**UNO, "job_name": "Q-G"}, "g2": {**UNO, "job_name": "Q-G", "valor_servicio": 420}})
+    r1, r2, g1, g2 = (x["mensaje_id"] for x in t["resultados"])
+    db = SessionLocal()
+    ps = servicio_bot.problemas(db, tel)
+    assert [(p["tipo"], p["ids"]) for p in ps] == [("lote_repetidos", [r1, r2]), ("grupo", [g1, g2])]
+    assert ps[1]["cosa"][0]["iguales"] is False and ps[0]["cosa"][0]["ya_registrado"]["nombre"] == "NICK"
+    uno = servicio_bot.problemas(db, tel, uno_por_uno=[r1, r2])  # «Ver uno por uno»
+    assert [p["tipo"] for p in uno] == ["repetido", "repetido", "grupo"]
+    db.close()
+
+
+def test_problemas_y_descartar_por_http_piden_la_llave(cliente):
+    assert cliente.post("/api/bot/problemas", json={"remitente": "1"}).status_code in (401, 403)
+    h = {"X-Llave-Chat": "llave-del-chat-de-pruebas"}
+    r = cliente.post("/api/bot/problemas", json={"remitente": "nadie"}, headers=h)
+    assert r.status_code == 200 and r.json() == {"preguntas": []}
+    assert cliente.post("/api/bot/problemas", json={"remitente": "1", "orden": "x"}, headers=h).status_code == 400
+    assert cliente.post("/api/bot/descartar", json={"remitente": "nadie"}, headers=h).json() == {"descartados": 0}

@@ -173,6 +173,31 @@ def borrar(body: IdsBody, db: Session = Depends(get_db)):
     return {"borrados": servicio_bot.borra(db, body.ids)}
 
 
+class ProblemasBody(BaseModel):
+    remitente: str
+    orden: str = "viejos"
+    saltados: List[int] = []
+    uno_por_uno: List[int] = []
+
+
+class DescartarBody(BaseModel):
+    remitente: str
+    antes_de: Optional[int] = None
+
+
+@router.post("/problemas")
+def problemas(body: ProblemasBody, db: Session = Depends(get_db)):
+    """D-383 · Lo que le falta por resolver a ese número, sacado del estado de cada mensaje (el chat no guarda copia)."""
+    if body.orden not in ("viejos", "nuevos"):
+        raise HTTPException(status_code=400, detail="Ese orden no existe")
+    return {"preguntas": servicio_bot.problemas(db, body.remitente, body.orden, body.saltados, body.uno_por_uno)}
+
+
+@router.post("/descartar")
+def descartar(body: DescartarBody, db: Session = Depends(get_db)):
+    return {"descartados": servicio_bot.descarta(db, body.remitente, body.antes_de)}
+
+
 @router.post("/deshacer")
 def deshacer(body: TandaIdBody, db: Session = Depends(get_db)):
     return servicio_bot.deshace_tanda(db, body.tanda)
